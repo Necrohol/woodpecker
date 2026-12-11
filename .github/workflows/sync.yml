@@ -21,6 +21,7 @@ jobs:
             dev-util/pkgdev \
             app-portage/gentoolkit \
             dev-vcs/git \
+            dev-lang/perl \
             dev-python/requests
 
       - name: Fix Git Permissions

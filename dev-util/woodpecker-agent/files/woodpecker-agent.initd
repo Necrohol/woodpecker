@@ -1,8 +1,13 @@
 #!/sbin/openrc-run
+# Converted with goose121/initify (MIT; see scripts/INITIFY-LICENSE).
 
-name="Woodpecker CI agent"
-description="Woodpecker CI agent daemon"
-command="/usr/bin/woodpecker-agent"
+command=/usr/bin/woodpecker-agent
+command_args=""
+
+name="woodpecker-agent"
+description="Woodpecker CI agent"
+
+command_user="woodpecker:woodpecker"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/woodpecker-agent.log"
@@ -15,6 +20,7 @@ depend() {
 }
 
 start_pre() {
+	checkpath -d -m 0750 -o woodpecker:woodpecker /var/lib/woodpecker
 	checkpath -d -m 0750 -o woodpecker:woodpecker /var/log
 	checkpath -f -m 0640 -o woodpecker:woodpecker "${output_log}"
 }

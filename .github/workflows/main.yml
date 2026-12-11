@@ -20,6 +20,7 @@ jobs:
             dev-util/pkgdev \
             dev-vcs/git \
             net-misc/curl \
+            dev-lang/perl \
             dev-python/requests
             
       - name: Run Update Script
@@ -33,6 +34,7 @@ jobs:
             dev-util/pkgdev \
             dev-vcs/git \
             net-misc/curl \
+            dev-lang/perl \
             dev-python/requests
 
       - name: Register Overlay for Portage

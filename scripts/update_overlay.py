@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
-import os
 import json
+import hashlib
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 from urllib.request import Request, urlopen
 
 
@@ -16,6 +19,12 @@ ARCH_MAP = {
     "riscv": "riscv64",
 }
 PKGS = ("server", "agent", "cli")
+INITIFY_URL = (
+    "https://raw.githubusercontent.com/goose121/initify/"
+    "fa83de1aa5b5bd2477f0a0b86263c6c0d1339f0d/initify.pl"
+)
+INITIFY_SHA256 = "6ef7dec4c6a9a921d23fe67b8af15f3541627bd471063d7941def18277d6ebbc"
+_INITIFY_SOURCE = None
 
 
 def setup_accounts() -> None:
@@ -37,7 +46,7 @@ def setup_accounts() -> None:
 
 
 def setup_service_files(pkg: str) -> None:
-    """Create OpenRC and systemd skeleton files for a package."""
+    """Create systemd units and initify-based OpenRC skeletons."""
     if pkg == "cli":
         return
 
@@ -48,37 +57,7 @@ def setup_service_files(pkg: str) -> None:
         f'# Configuration for woodpecker-{pkg}\n'
         'WOODPECKER_CONFIG_FILE="/etc/woodpecker/woodpecker.conf"\n'
     )
-    (files_dir / f"woodpecker-{pkg}.initd").write_text(
-        f'''#!/sbin/openrc-run
-
-name="Woodpecker CI {pkg}"
-description="Woodpecker CI {pkg} daemon"
-command="/usr/bin/woodpecker-{pkg}"
-command_background=true
-pidfile="/run/${{RC_SVCNAME}}.pid"
-output_log="/var/log/woodpecker-{pkg}.log"
-error_log="/var/log/woodpecker-{pkg}.log"
-extra_started_commands="reload"
-
-depend() {{
-\tneed net
-\tuse logger
-}}
-
-start_pre() {{
-\tcheckpath -d -m 0750 -o woodpecker:woodpecker /var/log
-\tcheckpath -f -m 0640 -o woodpecker:woodpecker "${{output_log}}"
-}}
-
-reload() {{
-\tebegin "Reloading ${{RC_SVCNAME}}"
-\tstart-stop-daemon --signal HUP --pidfile "${{pidfile}}"
-\teend $?
-}}
-'''
-    )
-    (files_dir / f"woodpecker-{pkg}.service").write_text(
-        f'''[Unit]
+    unit = f'''[Unit]
 Description=Woodpecker CI {pkg}
 After=network-online.target
 Wants=network-online.target
@@ -95,7 +74,71 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 '''
+    unit_path = files_dir / f"woodpecker-{pkg}.service"
+    unit_path.write_text(unit)
+    initd_path = files_dir / f"woodpecker-{pkg}.initd"
+    initd_path.write_text(convert_unit_to_openrc(unit, f"woodpecker-{pkg}"))
+
+
+def convert_unit_to_openrc(unit: str, service_name: str) -> str:
+    global _INITIFY_SOURCE
+    if _INITIFY_SOURCE is None:
+        request = Request(INITIFY_URL, headers={"User-Agent": "woodpecker-overlay"})
+        with urlopen(request, timeout=30) as response:
+            source = response.read()
+        if hashlib.sha256(source).hexdigest() != INITIFY_SHA256:
+            raise RuntimeError("Downloaded initify source failed its SHA-256 check")
+        _INITIFY_SOURCE = source
+
+    with tempfile.TemporaryDirectory(prefix="woodpecker-initify-") as directory:
+        temp_dir = Path(directory)
+        unit_path = temp_dir / f"{service_name}.service"
+        unit_path.write_text(unit)
+        converter = temp_dir / "initify.pl"
+        converter.write_bytes(_INITIFY_SOURCE)
+        subprocess.run(
+            ["perl", str(converter), "--name", service_name, str(unit_path)],
+            cwd=temp_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        initd_path = temp_dir / service_name
+        initd = initd_path.read_text()
+
+    initd = initd.replace("pidfile=\n", "")
+    initd = initd.replace(
+        "#!/sbin/openrc-run\n",
+        "#!/sbin/openrc-run\n"
+        "# Converted with goose121/initify (MIT; see scripts/INITIFY-LICENSE).\n",
+        1,
     )
+    initd += f'''
+command_user="woodpecker:woodpecker"
+command_background=true
+pidfile="/run/${{RC_SVCNAME}}.pid"
+output_log="/var/log/{service_name}.log"
+error_log="/var/log/{service_name}.log"
+extra_started_commands="reload"
+
+depend() {{
+\tneed net
+\tuse logger
+}}
+
+start_pre() {{
+\tcheckpath -d -m 0750 -o woodpecker:woodpecker /var/lib/woodpecker
+\tcheckpath -d -m 0750 -o woodpecker:woodpecker /var/log
+\tcheckpath -f -m 0640 -o woodpecker:woodpecker "${{output_log}}"
+}}
+
+reload() {{
+\tebegin "Reloading ${{RC_SVCNAME}}"
+\tstart-stop-daemon --signal HUP --pidfile "${{pidfile}}"
+\teend $?
+}}
+'''
+    return initd
 
 
 def gentoo_version(tag: str) -> str:
