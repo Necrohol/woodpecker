@@ -1,49 +1,125 @@
-import os
-import requests
+#!/usr/bin/env python3
 
-# --- Configuration ---
-REPO_ROOT = os.getcwd()
-API_URL = "https://github.com"
+import os
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+
+REPO_ROOT = Path(os.environ.get("WOODPECKER_OVERLAY_ROOT", os.getcwd()))
+API_URL = "https://api.github.com/repos/woodpecker-ci/woodpecker/releases"
 MAX_VERSIONS = 3
 ARCH_MAP = {
-    "amd64": "amd64", 
-    "arm": "arm", 
-    "arm64": "arm64", 
-    "riscv": "riscv64"
+    "amd64": "amd64",
+    "arm": "arm",
+    "arm64": "arm64",
+    "riscv": "riscv64",
 }
-PKGS = ["server", "agent", "cli"]
+PKGS = ("server", "agent", "cli")
 
-def setup_accounts():
-    """Create acct-group/user with proper home for rootless Podman storage."""
-    for cat in ["acct-group", "acct-user"]:
-        path = os.path.join(REPO_ROOT, cat, "woodpecker")
-        os.makedirs(path, exist_ok=True)
-        e_type = cat.replace("-", "_")
-        rdepend = 'RDEPEND="acct-group/woodpecker"' if "user" in cat else ""
-        content = f'EAPI=8\ninherit {e_type}\n{rdepend}\nACCT_{e_type.upper()}_ID=404\n'
-        if "user" in cat:
-            # Important: Rootless Podman needs a real home directory for container storage
-            content += 'ACCT_USER_GROUPS=( woodpecker )\nACCT_USER_HOME="/var/lib/woodpecker"\n'
-        with open(os.path.join(path, "woodpecker-0.ebuild"), "w") as f:
-            f.write(content)
 
-def get_ebuild_content(pkg, raw_v, src_uri):
-    """Generates the ebuild with post-inst instructions for Gentoo/Podman."""
+def setup_accounts() -> None:
+    """Create Gentoo account skeleton ebuilds."""
+    group_dir = REPO_ROOT / "acct-group" / "woodpecker"
+    user_dir = REPO_ROOT / "acct-user" / "woodpecker"
+    group_dir.mkdir(parents=True, exist_ok=True)
+    user_dir.mkdir(parents=True, exist_ok=True)
+
+    (group_dir / "woodpecker-0.ebuild").write_text(
+        'EAPI=8\ninherit acct-group\nACCT_GROUP_ID=404\n'
+    )
+    (user_dir / "woodpecker-0.ebuild").write_text(
+        'EAPI=8\ninherit acct-user\nACCT_USER_ID=404\n'
+        'ACCT_USER_GROUPS=( woodpecker )\n'
+        'ACCT_USER_HOME="/var/lib/woodpecker"\n'
+        'RDEPEND="acct-group/woodpecker"\n'
+    )
+
+
+def setup_service_files(pkg: str) -> None:
+    """Create OpenRC and systemd skeleton files for a package."""
+    if pkg == "cli":
+        return
+
+    files_dir = REPO_ROOT / "dev-util" / f"woodpecker-{pkg}" / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+
+    (files_dir / f"woodpecker-{pkg}.confd").write_text(
+        f'# Configuration for woodpecker-{pkg}\n'
+        'WOODPECKER_CONFIG_FILE="/etc/woodpecker/woodpecker.conf"\n'
+    )
+    (files_dir / f"woodpecker-{pkg}.initd").write_text(
+        f'''#!/sbin/openrc-run
+
+name="Woodpecker CI {pkg}"
+description="Woodpecker CI {pkg} daemon"
+command="/usr/bin/woodpecker-{pkg}"
+command_background=true
+pidfile="/run/${{RC_SVCNAME}}.pid"
+output_log="/var/log/woodpecker-{pkg}.log"
+error_log="/var/log/woodpecker-{pkg}.log"
+extra_started_commands="reload"
+
+depend() {{
+\tneed net
+\tuse logger
+}}
+
+start_pre() {{
+\tcheckpath -d -m 0750 -o woodpecker:woodpecker /var/log
+\tcheckpath -f -m 0640 -o woodpecker:woodpecker "${{output_log}}"
+}}
+
+reload() {{
+\tebegin "Reloading ${{RC_SVCNAME}}"
+\tstart-stop-daemon --signal HUP --pidfile "${{pidfile}}"
+\teend $?
+}}
+'''
+    )
+    (files_dir / f"woodpecker-{pkg}.service").write_text(
+        f'''[Unit]
+Description=Woodpecker CI {pkg}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=woodpecker
+Group=woodpecker
+EnvironmentFile=-/etc/woodpecker/woodpecker-{pkg}.conf
+ExecStart=/usr/bin/woodpecker-{pkg}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+'''
+    )
+
+
+def gentoo_version(tag: str) -> str:
+    if not tag.startswith("v"):
+        raise ValueError(f"Unexpected Woodpecker release tag: {tag}")
+    version = tag[1:]
+    if not version or any(part in version for part in ("-", "+")):
+        return version.replace("-", "_").replace("+", "_")
+    return version
+
+
+def get_ebuild_template(pkg: str, src_uri: str) -> str:
     iuse = "sqlite mysql postgresql nginx apache" if pkg == "server" else ""
-    
     content = f'''EAPI=8
 inherit systemd
 
 DESCRIPTION="Woodpecker CI {pkg} (binary)"
 HOMEPAGE="https://woodpecker-ci.org"
-SRC_URI="
-\t{src_uri}
-"
+SRC_URI="{src_uri}"
 S="${{WORKDIR}}"
 
 LICENSE="Apache-2.0"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~riscv"
+KEYWORDS="~amd64 ~arm ~arm64 ~riscv64"
 IUSE="{iuse}"
 RESTRICT="strip"
 
@@ -53,78 +129,89 @@ RDEPEND="
 \tapp-misc/ca-certificates
 '''
     if pkg == "server":
-        content += '\tsqlite? ( dev-db/sqlite:3 )\n\tmysql? ( dev-db/mysql )\n\tpostgresql? ( dev-db/postgresql )\n'
+        content += '\tsqlite? ( dev-db/sqlite:3 )\n'
+        content += '\tmysql? ( dev-db/mysql )\n'
+        content += '\tpostgresql? ( dev-db/postgresql )\n'
     elif pkg == "agent":
-        content += '\tapp-containers/podman[rootless,seccomp,wrapper]\n\tapp-containers/podman-compose[wrapper]\n'
-    
-    content += '"\n\nsrc_install() {\n\tdobin woodpecker-' + pkg + '\n'
+        content += '\tapp-containers/podman[rootless,seccomp,wrapper]\n'
+        content += '\tapp-containers/podman-compose[wrapper]\n'
+
+    content += '"\n\nsrc_install() {\n'
+    content += f'\tdobin "woodpecker-{pkg}"\n'
     if pkg != "cli":
         content += f'''
 \tnewinitd "${{FILESDIR}}/woodpecker-{pkg}.initd" "woodpecker-{pkg}"
 \tnewconfd "${{FILESDIR}}/woodpecker-{pkg}.confd" "woodpecker-{pkg}"
 \tsystemd_dounit "${{FILESDIR}}/woodpecker-{pkg}.service"
-\tinsinto /etc/woodpecker
-\tnewins "${{FILESDIR}}/woodpecker-{pkg}.confd" "woodpecker-{pkg}.conf"
+\tdodir /etc/woodpecker
+\tkeepdir /var/lib/woodpecker
 '''
     content += '}\n'
 
     if pkg == "agent":
         content += '''
 pkg_postinst() {
-\telog "For rootless Podman to work (especially for 'emerge' in containers):"
-\telog "1. Ensure /etc/subuid and /etc/subgid contain 'woodpecker:100000:65536'"
-\telog "2. The woodpecker user needs a valid shell and home (set to /var/lib/woodpecker)"
-\telog "3. Set DOCKER_HOST='unix:///run/user/$(id -u woodpecker)/podman/podman.sock' in /etc/conf.d/woodpecker-agent"
+\telog "For rootless Podman, ensure /etc/subuid and /etc/subgid include:"
+\telog "woodpecker:100000:65536"
+\telog "Set DOCKER_HOST='unix:///run/user/$(id -u woodpecker)/podman/podman.sock'"
 }
 '''
     return content
 
-# ... [Include the rest of the update_ebuilds() and service generation logic from before] ...
-def update_ebuilds():
-    headers = {"Accept": "application/vnd.github.v3+json"}
-    r = requests.get(API_URL, headers=headers)
-    if r.status_code != 200:
-        print(f"Error fetching releases: {r.status_code}")
-        return
-    
-    releases = r.json()
-    # (Raw Tag vX.Y.Z, Gentoo-safe version X_Y_Z)
+
+def update_ebuilds() -> None:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "woodpecker-gentoo-overlay",
+    }
+    if token := os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+
+    request = Request(API_URL, headers=headers)
+    with urlopen(request, timeout=30) as response:
+        releases = json.loads(response.read().decode())
+
     versions = []
-    for rel in releases:
-        if not rel.get('prerelease') and len(versions) < MAX_VERSIONS:
-            raw = rel['tag_name']
-            safe = raw.lstrip('v').replace('-', '_')
-            versions.append((raw, safe))
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        tag = release["tag_name"]
+        if tag.startswith("v") and "-" not in tag[1:] and "+" not in tag[1:]:
+            versions.append(tag)
+        if len(versions) == MAX_VERSIONS:
+            break
+
+    if not versions:
+        raise RuntimeError("No stable Woodpecker releases found")
 
     for pkg in PKGS:
-        setup_files(pkg)
-        pkg_path = os.path.join(REPO_ROOT, "dev-util", f"woodpecker-{pkg}")
-        os.makedirs(pkg_path, exist_ok=True)
-        
-        current_ebuilds = []
-        for raw_v, gentoo_v in versions:
-            ebuild_name = f"woodpecker-{pkg}-{gentoo_v}.ebuild"
-            current_ebuilds.append(ebuild_name)
-            
-            # Construct SRC_URI specifically for Woodpecker release naming
-            src_uri_lines = []
-            for arch, wp_arch in ARCH_MAP.items():
-                line = f'{arch}? ( https://github.com{raw_v}/woodpecker-{pkg}_linux_{wp_arch}.tar.gz )'
-                src_uri_lines.append(line)
-            src_uri = "\n\t".join(src_uri_lines)
+        setup_service_files(pkg)
+        package_dir = REPO_ROOT / "dev-util" / f"woodpecker-{pkg}"
+        package_dir.mkdir(parents=True, exist_ok=True)
+        expected = set()
 
-            content = get_ebuild_template(pkg, raw_v, src_uri)
-            with open(os.path.join(pkg_path, ebuild_name), "w") as f:
-                f.write(content)
+        for tag in versions:
+            gentoo_ver = gentoo_version(tag)
+            ebuild_name = f"woodpecker-{pkg}-{gentoo_ver}.ebuild"
+            expected.add(ebuild_name)
+            src_uri = " ".join(
+                f"{gentoo_arch}? ( "
+                f"https://github.com/woodpecker-ci/woodpecker/releases/download/"
+                f"{tag}/woodpecker-{pkg}_linux_{release_arch}.tar.gz )"
+                for gentoo_arch, release_arch in ARCH_MAP.items()
+            )
+            (package_dir / ebuild_name).write_text(
+                get_ebuild_template(pkg, src_uri)
+            )
 
-        # Prune old versions not in the latest set
-        for f in os.listdir(pkg_path):
-            if f.endswith(".ebuild") and f not in current_ebuilds:
-                os.remove(os.path.join(pkg_path, f))
+        for path in package_dir.glob("woodpecker-*.ebuild"):
+            if path.name not in expected:
+                path.unlink()
+
 
 if __name__ == "__main__":
-    print("Initializing Overlay Accounts...")
+    print("Initializing overlay account skeletons...")
     setup_accounts()
-    print("Updating Package Ebuilds...")
+    print("Updating Woodpecker package ebuild templates...")
     update_ebuilds()
     print("Done.")
