@@ -173,6 +173,7 @@ RDEPEND="
 \tapp-misc/ca-certificates
 '''
     if pkg == "server":
+        content += '\t|| ( www-apps/forgejo www-apps/gitea )\n'
         content += '\tsqlite? ( dev-db/sqlite:3 )\n'
         content += '\tmysql? ( dev-db/mysql )\n'
         content += '\tpostgresql? ( dev-db/postgresql )\n'

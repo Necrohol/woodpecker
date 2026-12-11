@@ -16,6 +16,7 @@ RDEPEND="
 	acct-group/woodpecker
 	acct-user/woodpecker
 	app-misc/ca-certificates
+	|| ( www-apps/forgejo www-apps/gitea )
 	sqlite? ( dev-db/sqlite:3 )
 	mysql? ( dev-db/mysql )
 	postgresql? ( dev-db/postgresql )
