@@ -14,3 +14,18 @@ sudo wget https://githubusercontent.com -O /etc/portage/repos.conf/woodpecker.co
 
 # 2. Sync the overlay
 sudo emaint sync -r woodpecker
+```
+
+## Converting systemd timer schedules
+
+The optional `.github/scripts/systemd-timer-to-cron.py` helper converts supported
+`OnCalendar` entries to five-field cron expressions:
+
+```bash
+python3 .github/scripts/systemd-timer-to-cron.py example.timer
+```
+
+It intentionally rejects schedules that cron cannot represent faithfully,
+including non-zero seconds, explicit years, persistent timers, and relative
+timer triggers. It does not create crontab entries or infer the command to run;
+review the output and attach the schedule to the appropriate command yourself.
