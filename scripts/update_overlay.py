@@ -109,6 +109,7 @@ def gentoo_version(tag: str) -> str:
 
 def get_ebuild_template(pkg: str, src_uri: str) -> str:
     iuse = "sqlite mysql postgresql nginx apache" if pkg == "server" else ""
+    keywords = "~amd64 ~arm64 ~riscv64" if pkg == "server" else "~amd64 ~arm ~arm64 ~riscv64"
     content = f'''EAPI=8
 inherit systemd
 
@@ -119,7 +120,7 @@ S="${{WORKDIR}}"
 
 LICENSE="Apache-2.0"
 SLOT="0"
-KEYWORDS="~amd64 ~arm ~arm64 ~riscv64"
+KEYWORDS="{keywords}"
 IUSE="{iuse}"
 RESTRICT="strip"
 

@@ -1,4 +1,4 @@
-name: Prepare Vuls upstream bump candidates
+name: Prepare Woodpecker upstream bump candidates
 
 on:
   schedule:
@@ -10,7 +10,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: vuls-upstream-bumps
+  group: woodpecker-upstream-bumps
   cancel-in-progress: false
 
 jobs:
@@ -28,11 +28,6 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: "1.25.x"
 
       - name: Check upstream releases and prepare candidate ebuilds
         id: update
@@ -71,11 +66,11 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: automation/upstream-release-candidates
           delete-branch: false
-          commit-message: "Prepare Vuls upstream release candidates"
-          title: "Review Vuls upstream release candidates"
+          commit-message: "Prepare Woodpecker upstream release candidates"
+          title: "Review Woodpecker upstream release candidates"
           body: |
-            This pull request tracks newly published Vuls ecosystem releases.
+            This pull request tracks newly published Woodpecker releases.
 
-            Go-module ebuild candidates are generated with updated `EGO_SUM` and `Manifest` entries. Other package releases are recorded for manual dependency review.
+            Binary ebuild candidates and `Manifest` entries are generated for the server, agent, and CLI packages.
 
             Docker ebuildtester result: `${{ steps.candidate-qa.outcome || 'not required' }}`

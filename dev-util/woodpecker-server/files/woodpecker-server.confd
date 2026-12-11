@@ -1,0 +1,2 @@
+# Configuration for woodpecker-server
+WOODPECKER_CONFIG_FILE="/etc/woodpecker/woodpecker.conf"

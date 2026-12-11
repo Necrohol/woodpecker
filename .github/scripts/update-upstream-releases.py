@@ -1,69 +1,71 @@
 #!/usr/bin/env python3
-"""Prepare reviewable ebuild bumps for supported Vuls Go modules."""
+"""Prepare Woodpecker release candidate ebuilds."""
 
 import hashlib
-import io
+import importlib.util
 import json
 import os
 import re
-import shutil
-import subprocess
-import tarfile
-import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[2]
-STATE_FILE = ROOT / ".github" / "upstream-release-state.json"
-RELEASES = {
-    "future-architect/vuls": None,
-    "vulsio/go-cve-dictionary": None,
-    "vulsio/go-exploitdb": None,
-    "vulsio/gost": None,
-    "vulsio/goval-dictionary": None,
-    "vulsio/go-msfdb": {
-        "category": "dev-go",
-        "package": "go-msfdb",
-        "go_dir": ".",
-    },
-    "ishiDACo/vulsrepo": {
-        "category": "www-apps",
-        "package": "vulsrepo",
-        "go_dir": "server",
-    },
+STATE_FILE = ROOT / ".github" / "woodpecker-release-state.json"
+REPOSITORY = "woodpecker-ci/woodpecker"
+VERSION_RE = re.compile(r"v(?P<version>[0-9]+(?:\.[0-9]+)+)\Z")
+EBUILD_RE = re.compile(
+    r"(?P<package>woodpecker-(?:server|agent|cli))-(?P<version>[0-9]+(?:\.[0-9]+)+)\.ebuild\Z"
+)
+ARCH_MAP = {
+    "amd64": "amd64",
+    "arm": "arm",
+    "arm64": "arm64",
+    "riscv64": "riscv64",
 }
-VERSION_RE = re.compile(r"v?(?P<version>[0-9]+(?:\.[0-9]+)+)\Z")
-EBUILD_RE = re.compile(r"(?P<package>.+)-(?P<version>[0-9]+(?:\.[0-9]+)+)\.ebuild\Z")
 
 
-def fetch_bytes(url: str, *, github: bool = False) -> bytes:
-    headers = {"User-Agent": "vuls-overlay-release-tracker"}
-    if github:
-        headers["Accept"] = "application/vnd.github+json"
-        token = os.environ.get("GITHUB_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+def fetch_json(url: str) -> dict:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "woodpecker-overlay-release-tracker",
+    }
+    if token := os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
     request = Request(url, headers=headers)
-    with urlopen(request, timeout=120) as response:
-        return response.read()
-
-
-def release_for(repository: str) -> tuple[str, tuple[int, ...]]:
-    url = f"https://api.github.com/repos/{repository}/releases/latest"
     try:
-        release = json.loads(fetch_bytes(url, github=True))
+        with urlopen(request, timeout=120) as response:
+            return json.loads(response.read())
     except HTTPError as error:
-        raise RuntimeError(f"Unable to read latest release for {repository}: {error}") from error
+        raise RuntimeError(f"Unable to read {url}: {error}") from error
+
+
+def release_for(repository: str = REPOSITORY) -> tuple[str, str, dict[str, dict]]:
+    release = fetch_json(
+        f"https://api.github.com/repos/{repository}/releases/latest"
+    )
     tag = release.get("tag_name", "")
     match = VERSION_RE.fullmatch(tag)
     if not match:
         raise ValueError(f"{repository} has an unsupported release tag: {tag!r}")
-    version = match.group("version")
-    if tag != f"v{version}":
-        raise ValueError(f"{repository} uses an unexpected release tag format: {tag!r}")
-    return tag, tuple(int(part) for part in version.split("."))
+    assets = {
+        asset["name"]: asset
+        for asset in release.get("assets", [])
+        if asset.get("name")
+    }
+    return tag, match.group("version"), assets
+
+
+def load_overlay_templates():
+    script = ROOT / "scripts" / "update_overlay.py"
+    spec = importlib.util.spec_from_file_location("update_overlay", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.REPO_ROOT = ROOT
+    return module
 
 
 def package_ebuilds(package_dir: Path, package: str) -> list[tuple[tuple[int, ...], Path]]:
@@ -71,123 +73,30 @@ def package_ebuilds(package_dir: Path, package: str) -> list[tuple[tuple[int, ..
     for path in package_dir.glob(f"{package}-*.ebuild"):
         match = EBUILD_RE.fullmatch(path.name)
         if match and match.group("package") == package:
-            result.append((tuple(int(part) for part in match.group("version").split(".")), path))
+            result.append(
+                (
+                    tuple(int(part) for part in match.group("version").split(".")),
+                    path,
+                )
+            )
     return sorted(result)
 
 
-def parse_go_sum(contents: str) -> list[str]:
-    entries = set()
-    for line in contents.splitlines():
-        fields = line.split()
-        if len(fields) < 2:
-            raise ValueError(f"Invalid go.sum line: {line!r}")
-        entries.add(f"{fields[0]} {fields[1]}")
-    if not entries:
-        raise ValueError("The upstream Go module has an empty go.sum")
-    return sorted(entries)
-
-
-def replace_ego_sum(template: str, entries: list[str]) -> str:
-    block = "EGO_SUM=(\n" + "".join(f'\t"{entry}"\n' for entry in entries) + ")"
-    updated, count = re.subn(r"(?ms)^EGO_SUM=\(\n.*?^\)", block, template, count=1)
-    if count != 1 or "go-module_set_globals" not in updated:
-        raise ValueError("The ebuild template does not have a supported go-module EGO_SUM")
-    return updated
-
-
-def escaped_module_path(module: str) -> str:
-    return re.sub(r"[A-Z]", lambda match: "!" + match.group().lower(), module)
-
-
-def distfile_for(entry: str) -> tuple[str, str]:
-    module, version_file = entry.split()
-    is_mod = version_file.endswith("/go.mod")
-    version = version_file[:-7] if is_mod else version_file
-    extension = "mod" if is_mod else "zip"
-    relative_uri = f"{escaped_module_path(module)}/@v/{version}.{extension}"
-    return relative_uri.replace("/", "%2F"), relative_uri
-
-
-def manifest_line(kind: str, filename: str, contents: bytes) -> str:
+def manifest_line(filename: str, contents: bytes) -> str:
     return (
-        f"{kind} {filename} {len(contents)} BLAKE2B "
+        f"DIST {filename} {len(contents)} BLAKE2B "
         f"{hashlib.blake2b(contents, digest_size=64).hexdigest()} "
         f"SHA512 {hashlib.sha512(contents).hexdigest()}"
     )
 
 
-def extract_archive(archive: bytes, destination: Path) -> Path:
-    root_names = set()
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-        for member in tar.getmembers():
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts or not path.parts:
-                raise ValueError(f"Unsafe path in source archive: {member.name!r}")
-            root_names.add(path.parts[0])
-            target = destination.joinpath(*path.parts)
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                if source is None:
-                    raise ValueError(f"Unable to read source archive member {member.name!r}")
-                with source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-            else:
-                raise ValueError(f"Unsupported source archive member: {member.name!r}")
-    if len(root_names) != 1:
-        raise ValueError("Expected one top-level directory in source archive")
-    return destination / next(iter(root_names))
-
-
-def module_dependencies(source: Path, go_dir: str) -> list[str]:
-    module_dir = source / go_dir
-    go_sum = module_dir / "go.sum"
-    if not go_sum.exists():
-        subprocess.run(["go", "mod", "tidy"], cwd=module_dir, check=True)
-    return parse_go_sum(go_sum.read_text())
-
-
-def add_package_bump(repository: str, release_tag: str, version: str) -> str:
-    package_info = RELEASES[repository]
-    package = package_info["package"]
-    package_dir = ROOT / package_info["category"] / package
-    ebuilds = package_ebuilds(package_dir, package)
-    if not ebuilds:
-        raise FileNotFoundError(f"No ebuild template found in {package_dir}")
-
-    latest_version, template_path = ebuilds[-1]
-    if tuple(int(part) for part in version.split(".")) <= latest_version:
-        return ""
-    template = template_path.read_text()
-    if "${PV}" not in template:
-        raise ValueError(f"{template_path} must use PV in its source URI")
-
-    archive_name = f"{package}-{version}.tar.gz"
-    archive_url = f"https://codeload.github.com/{repository}/tar.gz/refs/tags/{release_tag}"
-    archive = fetch_bytes(archive_url)
-    with tempfile.TemporaryDirectory(prefix="vuls-overlay-bump-") as temp_dir:
-        source_root = extract_archive(archive, Path(temp_dir))
-        dependencies = module_dependencies(source_root, package_info["go_dir"])
-
-    new_ebuild = package_dir / f"{package}-{version}.ebuild"
-    new_ebuild.write_text(replace_ego_sum(template, dependencies))
-
-    manifest_path = package_dir / "Manifest"
-    records = {
-        line.split()[1]: line
-        for line in manifest_path.read_text().splitlines()
-        if line.startswith("DIST ")
-    } if manifest_path.exists() else {}
-    records[archive_name] = manifest_line("DIST", archive_name, archive)
-    for entry in dependencies:
-        filename, relative_uri = distfile_for(entry)
-        contents = fetch_bytes(f"https://proxy.golang.org/{relative_uri}")
-        records[filename] = manifest_line("DIST", filename, contents)
-    manifest_path.write_text("\n".join(records[name] for name in sorted(records)) + "\n")
-    print(f"Prepared {new_ebuild.relative_to(ROOT)} from {release_tag}")
-    return f"{package_info['category']}/{package}"
+def fetch_asset(asset: dict) -> bytes:
+    request = Request(
+        asset["browser_download_url"],
+        headers={"User-Agent": "woodpecker-overlay-release-tracker"},
+    )
+    with urlopen(request, timeout=240) as response:
+        return response.read()
 
 
 def write_github_outputs(changed: bool, atoms: list[str]) -> None:
@@ -203,36 +112,69 @@ def write_summary(rows: list[tuple[str, str, str]]) -> None:
     if not summary:
         return
     lines = [
-        "## Vuls upstream release check",
+        "## Woodpecker upstream release check",
         "",
-        "| Upstream | Latest release | Handling |",
+        "| Package | Latest release | Handling |",
         "| --- | --- | --- |",
     ]
-    lines.extend(f"| `{repo}` | `{tag}` | {handling} |" for repo, tag, handling in rows)
+    lines.extend(f"| `{package}` | `{tag}` | {handling} |" for package, tag, handling in rows)
     with Path(summary).open("a") as stream:
         stream.write("\n".join(lines) + "\n")
 
 
 def main() -> None:
+    tag, version, assets = release_for()
     previous = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
-    current = {}
-    rows = []
+    current = {REPOSITORY: tag}
+    templates = load_overlay_templates()
+    templates.setup_accounts()
     atoms = []
+    rows = []
 
-    for repository, package_info in RELEASES.items():
-        tag, version_parts = release_for(repository)
-        current[repository] = tag
-        handling = "manual ebuild/dependency review"
-        if package_info:
-            version = ".".join(str(part) for part in version_parts)
-            atom = add_package_bump(repository, tag, version)
-            if atom:
-                atoms.append(atom)
-                handling = f"candidate ebuild for `{atom}`"
-            else:
-                handling = "already packaged"
-        rows.append((repository, tag, handling))
-        print(f"{repository}: {tag} ({handling})")
+    for package_name in ("server", "agent", "cli"):
+        package = f"woodpecker-{package_name}"
+        package_dir = ROOT / "dev-util" / package
+        package_dir.mkdir(parents=True, exist_ok=True)
+        templates.setup_service_files(package_name)
+
+        existing = package_ebuilds(package_dir, package)
+        latest_version = existing[-1][0] if existing else (0,)
+        candidate_version = tuple(int(part) for part in version.split("."))
+        if candidate_version <= latest_version:
+            rows.append((package, tag, "already packaged"))
+            continue
+
+        src_uri_parts = []
+        manifest_records = {}
+        for gentoo_arch, release_arch in ARCH_MAP.items():
+            filename = f"{package}_linux_{release_arch}.tar.gz"
+            asset = assets.get(filename)
+            if asset is None:
+                continue
+            src_uri_parts.append(
+                f"{gentoo_arch}? ( "
+                f"https://github.com/{REPOSITORY}/releases/download/"
+                f"v${{PV}}/{filename} )"
+            )
+            manifest_records[filename] = manifest_line(
+                filename, fetch_asset(asset)
+            )
+        if not src_uri_parts:
+            raise RuntimeError(f"{tag} publishes no Linux assets for {package}")
+        src_uri = " ".join(src_uri_parts)
+        ebuild_path = package_dir / f"{package}-{version}.ebuild"
+        ebuild_path.write_text(
+            templates.get_ebuild_template(package_name, src_uri)
+        )
+
+        manifest_path = package_dir / "Manifest"
+        manifest_path.write_text(
+            "\n".join(manifest_records[name] for name in sorted(manifest_records)) + "\n"
+        )
+
+        atoms.append(f"dev-util/{package}")
+        rows.append((package, tag, f"candidate ebuild `{ebuild_path.relative_to(ROOT)}`"))
+        print(f"Prepared {ebuild_path.relative_to(ROOT)} from {tag}")
 
     state_changed = current != previous
     if state_changed:

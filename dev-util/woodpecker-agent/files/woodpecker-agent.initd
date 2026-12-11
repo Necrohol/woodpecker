@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+
+name="Woodpecker CI agent"
+description="Woodpecker CI agent daemon"
+command="/usr/bin/woodpecker-agent"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/woodpecker-agent.log"
+error_log="/var/log/woodpecker-agent.log"
+extra_started_commands="reload"
+
+depend() {
+	need net
+	use logger
+}
+
+start_pre() {
+	checkpath -d -m 0750 -o woodpecker:woodpecker /var/log
+	checkpath -f -m 0640 -o woodpecker:woodpecker "${output_log}"
+}
+
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	start-stop-daemon --signal HUP --pidfile "${pidfile}"
+	eend $?
+}

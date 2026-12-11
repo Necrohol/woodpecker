@@ -1,0 +1,16 @@
+[Unit]
+Description=Woodpecker CI server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=woodpecker
+Group=woodpecker
+EnvironmentFile=-/etc/woodpecker/woodpecker-server.conf
+ExecStart=/usr/bin/woodpecker-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
